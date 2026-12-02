@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""E3 load generator: open-loop TCP session load through a timing relay.
+
+One request = one TCP session made by one client process. At each tick of the
+target rate the generator starts `CLIENT LISTEN_PORT ARGS...` (ARGS taken in
+turn from the sessions file). The client connects to a local relay on
+127.0.0.1:LISTEN_PORT, which forwards to --target and times every TCP session
+from accept to close. Process start time is recorded separately.
+
+A step is marked GENERATOR_LIMITED and stopped early when the generator, not
+the server, falls behind (tick lateness over --max-lag-ms or more than
+--max-inflight live clients). Such rows are not a server measurement.
+
+Outputs: OUT.csv (docs/templates/load-summary.csv columns, one row per step and
+repeat) and OUT.jsonl (one detail object per step, written as each step ends).
+The sessions file is a JSON list of {"id": str, "args": [str, ...]}. Keep it
+outside the repository when its arguments are private.
+"""
+import argparse
+import asyncio
+import csv
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+FIELDS = ["run_id", "condition", "repeat", "client_version", "client_origin", "load_level",
+          "offered_rps", "completed_rps", "duration_s", "requests_sent", "requests_ok",
+          "requests_error", "error_rate", "p50_ms", "p95_ms", "server_spec", "link",
+          "started_at", "code_commit", "notes"]
+LEVELS = ("low", "medium", "high", "pilot")
+
+
+def percentile(values, q):
+    """Nearest-rank percentile; None for no values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, -(-len(ordered) * q // 100))  # ceil(n*q/100), at least 1
+    return ordered[int(rank) - 1]
+
+
+def is_stable(sent, ok, rate, duration):
+    """Team rule (2026-12-02): error rate under 1% and success throughput >= 95% of target."""
+    return bool(sent) and (sent - ok) / sent < 0.01 and ok / duration >= 0.95 * rate
+
+
+def cpu_sample():
+    """(total, idle) jiffies of the machine the generator runs on, or None off Linux."""
+    try:
+        with open("/proc/stat", encoding="ascii") as stream:
+            parts = [int(x) for x in stream.readline().split()[1:]]
+        return sum(parts), parts[3] + parts[4]
+    except OSError:
+        return None
+
+
+def cpu_busy(a, b):
+    if not a or not b or b[0] == a[0]:
+        return None
+    return round(100 * (1 - (b[1] - a[1]) / (b[0] - a[0])), 1)
+
+
+def git_commit():
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
+                                         stderr=subprocess.DEVNULL).strip()
+        dirty = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                                        text=True, stderr=subprocess.DEVNULL).strip()
+        return commit + ("-dirty" if dirty else "")
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+class Relay:
+    """Forwards each accepted connection to the target and times it."""
+
+    def __init__(self, host, port):
+        self.target = (host, port)
+        self.active = 0
+        self.peak = 0
+        self.sessions = []  # (accept_t, close_t, upstream_ok)
+        self.tasks = set()
+
+    async def handle(self, reader, writer):
+        self.tasks.add(asyncio.current_task())
+        accepted = time.monotonic()
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        upstream_ok = False
+        try:
+            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*self.target), 5)
+            upstream_ok = True
+            await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+            up_writer.close()
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+            self.active -= 1
+            self.sessions.append((accepted, time.monotonic(), upstream_ok))
+            self.tasks.discard(asyncio.current_task())
+
+    async def drain(self, timeout):
+        pending = [t for t in self.tasks if not t.done()]
+        if pending:
+            _, still = await asyncio.wait(pending, timeout=timeout)
+            for task in still:
+                task.cancel()
+            if still:
+                await asyncio.gather(*still, return_exceptions=True)
+
+
+async def _pipe(src, dst):
+    try:
+        while data := await src.read(65536):
+            dst.write(data)
+            await dst.drain()
+    except (OSError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except OSError:
+            pass
+
+
+async def run_client(command, port, session, timeout):
+    begin = time.monotonic()
+    result = {"id": session["id"], "begin": begin, "spawn_ms": None, "total_ms": None,
+              "code": None, "out": None, "timeout": False, "exc": None}
+    try:
+        proc = await asyncio.create_subprocess_exec(*command, str(port), *session["args"],
+                                                    stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL)
+    except OSError as error:
+        result["exc"] = type(error).__name__
+        return result
+    result["spawn_ms"] = (time.monotonic() - begin) * 1000
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        result["code"] = proc.returncode
+        result["out"] = hashlib.sha256(out).hexdigest()
+    except asyncio.TimeoutError:
+        result["timeout"] = True
+        proc.kill()
+        await proc.wait()
+    result["total_ms"] = (time.monotonic() - begin) * 1000
+    return result
+
+
+async def run_step(command, port, sessions, refs, relay, rate, warmup, duration, *,
+                   client_timeout, max_lag_ms, max_inflight):
+    interval = 1.0 / rate
+    start = time.monotonic()
+    measure_from = start + warmup
+    end = measure_from + duration
+    tasks = []
+    inflight = 0
+    limited = None
+    max_late = 0.0
+    cpu = {}
+
+    async def sample_cpu():
+        await asyncio.sleep(max(0.0, measure_from - time.monotonic()))
+        cpu["a"] = cpu_sample()
+
+    def done(_task):
+        nonlocal inflight
+        inflight -= 1
+
+    sampler = asyncio.create_task(sample_cpu())
+    relay.peak = relay.active
+    tick = 0
+    while True:
+        due = start + tick * interval
+        if due >= end:
+            break
+        now = time.monotonic()
+        await asyncio.sleep(max(0.0, due - now))  # always yields, so clients and relay keep running
+        late = time.monotonic() - due
+        max_late = max(max_late, late)
+        if late * 1000 > max_lag_ms:
+            limited = f"tick {late * 1000:.0f} ms late (limit {max_lag_ms:g} ms)"
+            break
+        if inflight >= max_inflight:
+            limited = f"{inflight} clients still running (limit {max_inflight})"
+            break
+        session = sessions[tick % len(sessions)]
+        task = asyncio.create_task(run_client(command, port, session, client_timeout))
+        inflight += 1
+        task.add_done_callback(done)
+        tasks.append((due >= measure_from, task))
+        tick += 1
+    stopped = time.monotonic()
+    if not sampler.done():
+        sampler.cancel()
+    cpu["b"] = cpu_sample()
+    results = []
+    for in_window, task in tasks:
+        item = await task
+        item["in_window"] = in_window
+        results.append(item)
+
+    window = [r for r in results if r["in_window"]]
+    ok = [r for r in window if r["code"] == 0 and r["out"] == refs[r["id"]]]
+    measured_s = max(0.0, min(stopped, end) - measure_from) if limited else duration
+    in_window = [(a, b, up) for a, b, up in relay.sessions if measure_from <= a < end]
+    relay_ms = [(b - a) * 1000 for a, b, up in in_window if up]
+    spawn = [r["spawn_ms"] for r in window if r["spawn_ms"] is not None]
+    return {
+        "offered_rps": rate, "duration_s": duration, "measured_s": round(measured_s, 3),
+        "generator_limited": limited,
+        "requests_sent": len(window), "requests_ok": len(ok), "requests_error": len(window) - len(ok),
+        "timeouts": sum(r["timeout"] for r in window),
+        "exit_nonzero": sum(1 for r in window if r["code"] not in (0, None)),
+        "output_mismatch": sum(1 for r in window if r["code"] == 0 and r["out"] != refs[r["id"]]),
+        "spawn_failed": sum(1 for r in window if r["exc"]),
+        "relay_sessions": len(relay_ms), "relay_upstream_failed": len(in_window) - len(relay_ms),
+        "p50_ms": percentile(relay_ms, 50), "p95_ms": percentile(relay_ms, 95),
+        "process_p50_ms": percentile([r["total_ms"] for r in ok], 50),
+        "process_p95_ms": percentile([r["total_ms"] for r in ok], 95),
+        "spawn_p50_ms": percentile(spawn, 50), "spawn_p95_ms": percentile(spawn, 95),
+        "peak_connections": relay.peak, "generator_cpu_pct": cpu_busy(cpu.get("a"), cpu.get("b")),
+        "max_tick_late_ms": round(max_late * 1000, 1),
+    }
+
+
+def fmt(value, digits=2):
+    return "" if value is None else round(value, digits)
+
+
+def csv_row(args, repeat, level, res, started_at, commit):
+    sent, ok = res["requests_sent"], res["requests_ok"]
+    seconds = res["measured_s"] or args.duration
+    notes = [args.notes] if args.notes else []
+    if res["generator_limited"]:
+        notes.append(f"GENERATOR_LIMITED: {res['generator_limited']} (not a server measurement)")
+    notes.append(f"generator_cpu={res['generator_cpu_pct']}% peak_conn={res['peak_connections']} "
+                 f"spawn_p95={fmt(res['spawn_p95_ms'], 1)}ms max_tick_late={res['max_tick_late_ms']}ms")
+    return {"run_id": args.run_id, "condition": args.condition, "repeat": repeat,
+            "client_version": args.client_version, "client_origin": args.client_origin, "load_level": level,
+            "offered_rps": f"{res['offered_rps']:g}", "completed_rps": round(ok / seconds, 2) if seconds else "",
+            "duration_s": f"{res['measured_s']:g}", "requests_sent": sent, "requests_ok": ok,
+            "requests_error": res["requests_error"], "error_rate": round((sent - ok) / sent, 4) if sent else "",
+            "p50_ms": fmt(res["p50_ms"]), "p95_ms": fmt(res["p95_ms"]), "server_spec": args.server_spec,
+            "link": args.link, "started_at": started_at, "code_commit": commit, "notes": "; ".join(notes)}
+
+
+def load_sessions(path):
+    sessions = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(sessions, list) or not sessions:
+        raise SystemExit("sessions file must be a non-empty JSON list")
+    seen = set()
+    for item in sessions:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] in seen
+                or not isinstance(item.get("args"), list) or not all(isinstance(a, str) for a in item["args"])):
+            raise SystemExit('each session needs a unique "id" and "args" (list of strings)')
+        seen.add(item["id"])
+    return sessions
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--client", required=True, help='client command, e.g. "/path/n10-client"; run as CLIENT PORT ARGS...')
+    ap.add_argument("--sessions", required=True, help='JSON list of {"id", "args"}')
+    ap.add_argument("--target", required=True, help="server HOST:PORT the relay forwards to")
+    ap.add_argument("--listen-port", type=int, default=19010, help="local relay port the client connects to")
+    ap.add_argument("--rates", required=True, help="comma-separated sessions/s, e.g. 10,50,100")
+    ap.add_argument("--levels", default="", help="comma-separated low/medium/high per rate; omit for pilot")
+    ap.add_argument("--warmup", type=float, default=10.0)
+    ap.add_argument("--duration", type=float, default=60.0)
+    ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--rest", type=float, default=20.0, help="seconds between steps")
+    ap.add_argument("--client-timeout", type=float, default=10.0)
+    ap.add_argument("--max-lag-ms", type=float, default=500.0)
+    ap.add_argument("--max-inflight", type=int, default=1000)
+    ap.add_argument("--run-id", required=True)
+    ap.add_argument("--condition", default="original")
+    ap.add_argument("--client-version", default="original")
+    ap.add_argument("--client-origin", default="original")
+    ap.add_argument("--server-spec", default="")
+    ap.add_argument("--link", default="")
+    ap.add_argument("--code-commit", default=None, help="override; default is this checkout's git HEAD")
+    ap.add_argument("--notes", default="")
+    ap.add_argument("--out", required=True, help="output prefix; OUT.csv and OUT.jsonl must not exist")
+    args = ap.parse_args(argv)
+    args.rate_list = [float(x) for x in args.rates.split(",")]
+    if any(r <= 0 for r in args.rate_list):
+        ap.error("rates must be positive")
+    args.level_list = args.levels.split(",") if args.levels else ["pilot"] * len(args.rate_list)
+    if len(args.level_list) != len(args.rate_list) or any(lv not in LEVELS for lv in args.level_list):
+        ap.error("--levels needs one of low/medium/high per rate")
+    if args.duration <= 0 or args.warmup < 0 or args.repeats < 1 or args.max_inflight < 1:
+        ap.error("duration > 0, warmup >= 0, repeats >= 1, max-inflight >= 1")
+    host, _, port = args.target.rpartition(":")
+    if not host or not port.isdigit():
+        ap.error("--target must be HOST:PORT")
+    args.target_host, args.target_port = host, int(port)
+    return args
+
+
+async def run(args):
+    command = shlex.split(args.client)
+    sessions = load_sessions(args.sessions)
+    commit = git_commit() if args.code_commit is None else args.code_commit
+    relay = Relay(args.target_host, args.target_port)
+    server = await asyncio.start_server(relay.handle, "127.0.0.1", args.listen_port, backlog=4096)
+    status = 0
+    try:
+        refs = {}
+        for session in sessions:  # reference output: one sequential run per session
+            before = len(relay.sessions)
+            result = await run_client(command, args.listen_port, session, args.client_timeout)
+            await relay.drain(args.client_timeout)
+            relayed = relay.sessions[before:]
+            if result["code"] != 0 or not relayed or not all(up for _, _, up in relayed):
+                print(f"reference run failed for {session['id']}: code={result['code']} "
+                      f"timeout={result['timeout']} error={result['exc']} "
+                      f"relay_sessions={len(relayed)} upstream_ok={all(up for _, _, up in relayed)}",
+                      file=sys.stderr)
+                return 2
+            refs[session["id"]] = result["out"]
+        print(f"reference ok: {len(refs)} sessions", flush=True)
+        started_at = datetime.now(timezone.utc).isoformat()
+        with open(f"{args.out}.csv", "x", newline="", encoding="utf-8") as table, \
+                open(f"{args.out}.jsonl", "x", encoding="utf-8") as detail:
+            writer = csv.DictWriter(table, fieldnames=FIELDS)
+            writer.writeheader()
+            for repeat in range(1, args.repeats + 1):
+                for index, (rate, level) in enumerate(zip(args.rate_list, args.level_list)):
+                    res = await run_step(command, args.listen_port, sessions, refs, relay, rate,
+                                         args.warmup, args.duration, client_timeout=args.client_timeout,
+                                         max_lag_ms=args.max_lag_ms, max_inflight=args.max_inflight)
+                    writer.writerow(csv_row(args, repeat, level, res, started_at, commit))
+                    table.flush()
+                    detail.write(json.dumps({"repeat": repeat, "load_level": level, **res}) + "\n")
+                    detail.flush()
+                    verdict = ("INVALID (generator limited)" if res["generator_limited"] else
+                               "STABLE" if is_stable(res["requests_sent"], res["requests_ok"], rate, args.duration)
+                               else "UNSTABLE")
+                    print(f"repeat {repeat} {level} {rate:g}/s sent={res['requests_sent']} ok={res['requests_ok']} "
+                          f"error={res['requests_error']} p50={fmt(res['p50_ms'])} p95={fmt(res['p95_ms'])} "
+                          f"cpu={res['generator_cpu_pct']}% peak_conn={res['peak_connections']} "
+                          f"spawn_p95={fmt(res['spawn_p95_ms'], 1)} late_max={res['max_tick_late_ms']}ms {verdict}",
+                          flush=True)
+                    if res["generator_limited"]:
+                        status = 3
+                    last = repeat == args.repeats and index == len(args.rate_list) - 1
+                    await relay.drain(args.client_timeout)
+                    if not last:
+                        await asyncio.sleep(args.rest)
+    finally:
+        server.close()
+        await server.wait_closed()
+        await relay.drain(args.client_timeout)
+    return status
+
+
+def main(argv=None):
+    return asyncio.run(run(parse_args(sys.argv[1:] if argv is None else argv)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
