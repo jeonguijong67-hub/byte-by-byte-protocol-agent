@@ -119,9 +119,9 @@ class LoadRunTests(unittest.TestCase):
         self.assertEqual(proc.stdout.readline().strip(), "ready")
         return port
 
-    def run_load(self, target_port, sessions, *extra):
+    def run_load(self, target_port, sessions, *extra, out=None):
         (self.dir / "sessions.json").write_text(json.dumps(sessions), encoding="utf-8")
-        out = self.dir / f"out-{time.monotonic_ns()}"
+        out = out or self.dir / f"out-{time.monotonic_ns()}"
         code = e3.main(["--client", self.client, "--sessions", str(self.dir / "sessions.json"),
                         "--target", f"127.0.0.1:{target_port}", "--listen-port", str(free_port()),
                         "--run-id", "test-run", "--out", str(out), "--rest", "0.1", *extra])
@@ -150,6 +150,15 @@ class LoadRunTests(unittest.TestCase):
         details = [json.loads(line) for line in Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(details), 4)
         self.assertTrue(all(d["generator_limited"] is None and d["relay_sessions"] > 0 for d in details))
+
+    def test_missing_output_directory_is_created(self):
+        port = self.start_server()
+        out = self.dir / "runs" / "e3" / "fresh-checkout"
+        code, out = self.run_load(port, [{"id": "a", "args": ["x"]}],
+                                  "--rates", "10", "--warmup", "0", "--duration", "0.5", out=out)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.rows(out)), 1)
+        self.assertTrue(Path(f"{out}.jsonl").is_file())
 
     def test_changed_output_counts_as_error(self):
         port = self.start_server(mode="counter")

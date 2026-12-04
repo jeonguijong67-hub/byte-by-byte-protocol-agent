@@ -24,7 +24,8 @@ python3 scripts/e3-load.py --client /path/client --sessions /저장소밖/sessio
 ```
 
 - `code_commit`은 이 체크아웃의 git HEAD(변경이 있으면 `-dirty`)로 자동 기록된다.
-- 비공개 세션 인자는 저장소 밖에 두고, 결과 파일은 `runs/`(Git 제외) 아래에 쓴다.
+- 비공개 세션 인자는 저장소 밖에 두고, 결과 파일은 `runs/`(Git 제외) 아래에 쓴다. `--out`의 상위 폴더가 없으면 만든다.
+- Windows Docker에서는 클라이언트 실행 파일을 컨테이너 안(예: `/tmp`)에 복사해서 `--client`로 지정한다. 호스트 폴더 마운트에서 바로 띄우면 프로세스 시작이 느려져 부하 쪽 한계가 낮아진다.
 - Python 3.11 이상, 표준 라이브러리만 쓴다. CPU 기록은 Linux(`/proc/stat`)에서만 된다.
 
 ## 2026-12-02 확인 기록 (AI 실행)

@@ -329,6 +329,7 @@ async def run(args):
             refs[session["id"]] = result["out"]
         print(f"reference ok: {len(refs)} sessions", flush=True)
         started_at = datetime.now(timezone.utc).isoformat()
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)  # runs/ is git-ignored, so a fresh clone lacks it
         with open(f"{args.out}.csv", "x", newline="", encoding="utf-8") as table, \
                 open(f"{args.out}.jsonl", "x", encoding="utf-8") as detail:
             writer = csv.DictWriter(table, fieldnames=FIELDS)
