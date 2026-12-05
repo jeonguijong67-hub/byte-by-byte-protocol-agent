@@ -2,9 +2,11 @@
 compiler or private material is needed.
 Run: python3 -m unittest discover -s scripts -p "test_e3*.py" -v"""
 import asyncio
+import contextlib
 import csv
 import errno
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shlex
@@ -179,6 +181,24 @@ class LoadRunTests(unittest.TestCase):
         args = e3.parse_args(["--client", "c", "--sessions", "s", "--target", "h:1", "--rates", "10",
                               "--run-id", "r", "--out", "o"])
         self.assertIn(f"upstream_errors=ECONNREFUSED:{failed}", e3.csv_row(args, 1, "pilot", res, "t", "c")["notes"])
+
+    def test_port_budget_stops_the_step_as_generator_limited(self):
+        port = self.start_server()
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code, out = self.run_load(port, [{"id": "a", "args": ["x"]}],
+                                      "--rates", "20", "--warmup", "0", "--duration", "3",
+                                      "--port-budget", "20", "--port-hold", "60")
+        self.assertEqual(code, 3)
+        self.assertIn("port budget", printed.getvalue())  # warned before measuring
+        row = self.rows(out)[0]
+        self.assertIn("GENERATOR_LIMITED: port budget", row["notes"])
+        self.assertLess(int(row["requests_sent"]), 20)
+
+    def test_local_port_errors_mean_the_generator_ran_out(self):
+        self.assertIn("EADDRNOTAVAIL", e3.local_port_limit({"EADDRNOTAVAIL": 3, "ECONNREFUSED": 1}))
+        self.assertIsNone(e3.local_port_limit({"ECONNREFUSED": 5}))
+        self.assertIsNone(e3.local_port_limit({}))
 
     def test_connect_error_codes(self):
         self.assertEqual(e3.connect_error_code(ConnectionRefusedError()), "ECONNREFUSED")

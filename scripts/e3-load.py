@@ -8,8 +8,15 @@ turn from the sessions file). The client connects to a local relay on
 from accept to close. Process start time is recorded separately.
 
 A step is marked GENERATOR_LIMITED and stopped early when the generator, not
-the server, falls behind (tick lateness over --max-lag-ms or more than
---max-inflight live clients). Such rows are not a server measurement.
+the server, falls behind (tick lateness over --max-lag-ms, more than
+--max-inflight live clients, or --port-budget nearly used up). Upstream
+EADDRNOTAVAIL/EADDRINUSE also mark the step. Such rows are not a server
+measurement.
+
+--port-budget/--port-hold cover generators whose outbound connections use a
+host port that stays in TIME_WAIT after close, e.g. Docker Desktop on Windows:
+16384 dynamic ports held 120 s, so about 136 sessions/s at most. The tool
+counts the connections it opened in the last --port-hold seconds.
 
 Outputs: OUT.csv (docs/templates/load-summary.csv columns, one row per step and
 repeat) and OUT.jsonl (one detail object per step, written as each step ends).
@@ -19,6 +26,7 @@ outside the repository when its arguments are private.
 import argparse
 import asyncio
 import csv
+from collections import deque
 import errno
 import hashlib
 import json
@@ -97,6 +105,18 @@ def wall_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+PORT_BUDGET_SHARE = 0.9  # leave room for the host's other connections
+LOCAL_PORT_ERRORS = ("EADDRNOTAVAIL", "EADDRINUSE")
+
+
+def local_port_limit(errors):
+    """Upstream errors that mean the generator host ran out of local ports, as a GENERATOR_LIMITED reason."""
+    found = {code: errors[code] for code in LOCAL_PORT_ERRORS if errors.get(code)}
+    if not found:
+        return None
+    return "generator ran out of local ports (" + ",".join(f"{c}:{n}" for c, n in found.items()) + ")"
+
+
 class Relay:
     """Forwards each accepted connection to the target and times it."""
 
@@ -106,11 +126,19 @@ class Relay:
         self.peak = 0
         self.sessions = []  # (accept_t, close_t, upstream_ok)
         self.failures = []  # (accept_t, wall-clock time, error code) for upstream connect failures
+        self.opened = deque()  # accept_t of every upstream attempt, for the port budget
         self.tasks = set()
+
+    def opened_within(self, seconds):
+        cutoff = time.monotonic() - seconds
+        while self.opened and self.opened[0] < cutoff:
+            self.opened.popleft()
+        return len(self.opened)
 
     async def handle(self, reader, writer):
         self.tasks.add(asyncio.current_task())
         accepted = time.monotonic()
+        self.opened.append(accepted)
         self.active += 1
         self.peak = max(self.peak, self.active)
         upstream_ok = False
@@ -178,7 +206,7 @@ async def run_client(command, port, session, timeout):
 
 
 async def run_step(command, port, sessions, refs, relay, rate, warmup, duration, *,
-                   client_timeout, max_lag_ms, max_inflight):
+                   client_timeout, max_lag_ms, max_inflight, port_budget=0, port_hold=120.0):
     interval = 1.0 / rate
     step_started_at = wall_now()
     start = time.monotonic()
@@ -215,6 +243,10 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
         if inflight >= max_inflight:
             limited = f"{inflight} clients still running (limit {max_inflight})"
             break
+        if port_budget and (opened := relay.opened_within(port_hold)) >= port_budget * PORT_BUDGET_SHARE:
+            limited = (f"port budget: {opened} connections in the last {port_hold:g} s "
+                       f"(budget {port_budget}, stop at {PORT_BUDGET_SHARE:.0%})")
+            break
         session = sessions[tick % len(sessions)]
         task = asyncio.create_task(run_client(command, port, session, client_timeout))
         inflight += 1
@@ -245,6 +277,7 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
     errors = {}
     for _, code in failures:
         errors[code] = errors.get(code, 0) + 1
+    limited = limited or local_port_limit(errors)
     return {
         "step_started_at": step_started_at, "step_ended_at": wall_now(),
         "upstream_errors": errors, "upstream_failures_per_second": per_second,
@@ -320,6 +353,11 @@ def parse_args(argv):
     ap.add_argument("--client-timeout", type=float, default=10.0)
     ap.add_argument("--max-lag-ms", type=float, default=500.0)
     ap.add_argument("--max-inflight", type=int, default=1000)
+    ap.add_argument("--port-budget", type=int, default=0,
+                    help="host ports for outbound connections; 0 = off. Docker Desktop on Windows: 16384 "
+                         "(netsh int ipv4 show dynamicport tcp)")
+    ap.add_argument("--port-hold", type=float, default=120.0,
+                    help="seconds a closed connection keeps its port (Windows TIME_WAIT: 120)")
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--condition", default="original")
     ap.add_argument("--client-version", default="original")
@@ -338,6 +376,8 @@ def parse_args(argv):
         ap.error("--levels needs one of low/medium/high per rate")
     if args.duration <= 0 or args.warmup < 0 or args.repeats < 1 or args.max_inflight < 1:
         ap.error("duration > 0, warmup >= 0, repeats >= 1, max-inflight >= 1")
+    if args.port_budget < 0 or args.port_hold <= 0:
+        ap.error("port-budget >= 0, port-hold > 0")
     host, _, port = args.target.rpartition(":")
     if not host or not port.isdigit():
         ap.error("--target must be HOST:PORT")
@@ -367,6 +407,13 @@ async def run(args):
                 return 2
             refs[session["id"]] = result["out"]
         print(f"reference ok: {len(refs)} sessions", flush=True)
+        if args.port_budget:
+            usable = args.port_budget * PORT_BUDGET_SHARE
+            for rate in sorted(set(args.rate_list)):
+                if rate * min(args.port_hold, args.warmup + args.duration) >= usable:
+                    print(f"warning: {rate:g}/s uses about {usable / rate:.0f} s of the port budget "
+                          f"({args.port_budget} ports held {args.port_hold:g} s); that step will stop as "
+                          f"GENERATOR_LIMITED. Sustainable: about {usable / args.port_hold:.0f}/s", flush=True)
         started_at = datetime.now(timezone.utc).isoformat()
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)  # runs/ is git-ignored, so a fresh clone lacks it
         with open(f"{args.out}.csv", "x", newline="", encoding="utf-8") as table, \
@@ -377,7 +424,8 @@ async def run(args):
                 for index, (rate, level) in enumerate(zip(args.rate_list, args.level_list)):
                     res = await run_step(command, args.listen_port, sessions, refs, relay, rate,
                                          args.warmup, args.duration, client_timeout=args.client_timeout,
-                                         max_lag_ms=args.max_lag_ms, max_inflight=args.max_inflight)
+                                         max_lag_ms=args.max_lag_ms, max_inflight=args.max_inflight,
+                                         port_budget=args.port_budget, port_hold=args.port_hold)
                     writer.writerow(csv_row(args, repeat, level, res, started_at, commit))
                     table.flush()
                     detail.write(json.dumps({"repeat": repeat, "load_level": level, **res}) + "\n")

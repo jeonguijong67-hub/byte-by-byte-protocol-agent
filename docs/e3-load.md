@@ -14,6 +14,12 @@
 
 부하 기기가 따라가지 못하면 서버 측정이 아니다. 예약 시각보다 `--max-lag-ms`(기본 500) 넘게 늦거나, 실행 중인 클라이언트가 `--max-inflight`(기본 1000) 이상이면 그 단계를 멈추고 `notes`에 `GENERATOR_LIMITED`를 적는다(종료 코드 3). 이 행은 서버 성능으로 해석하지 않는다. `notes`에는 부하 기기 CPU, 최대 동시 연결 수, 프로세스 시작 p95, 최대 예약 지연도 남는다. 단계별 상세는 `OUT.jsonl`에 단계가 끝날 때마다 쓴다.
 
+### 부하 기기 포트 고갈
+
+Windows의 Docker Desktop에서 실행하면 컨테이너가 여는 연결마다 **Windows 포트**를 하나씩 쓰고, 그 포트는 연결이 끝난 뒤에도 TIME_WAIT로 120초 묶인다. 기본 동적 포트는 16,384개라서, 지속할 수 있는 최대는 약 16384 ÷ 120 ≈ 136세션/초다. 이를 넘으면 포트가 바닥난 몇 초 동안 서버와 상관없이 모든 연결이 `ECONNREFUSED`로 실패하고, 가장 오래된 포트가 풀릴 때(첫 연결 뒤 약 120초) 회복된다(2026-12-05 김태형 서버 진단: N10·에코 모두 250/s에서 같은 실패, 컨테이너 연결 1,000개 → Windows TIME_WAIT 1,006개).
+
+`--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다.
+
 ## 서버 접속 실패 기록
 
 중계가 서버에 접속하지 못하면 오류 종류와 시각을 남긴다. `OUT.jsonl`의 각 단계에 `step_started_at`·`step_ended_at`(UTC), `upstream_errors`(종류별 건수), `upstream_failure_first`·`upstream_failure_last`, `upstream_failures_per_second`(초 단위 건수)가 들어가고, CSV `notes`에는 `upstream_errors=ECONNREFUSED:136,ECONNRESET:1 first=… last=…`처럼 요약이 붙는다. 종류는 Windows·Linux 공통 이름으로 쓴다: `ECONNREFUSED`(포트에서 거절), `ECONNRESET`·`ECONNABORTED`(연결 중 끊김), `TIMEOUT`(5초 안에 연결 안 됨), 그 밖은 errno 이름.
