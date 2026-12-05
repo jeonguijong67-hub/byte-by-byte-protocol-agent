@@ -105,6 +105,20 @@ def wall_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+_WALL_MINUS_MONOTONIC = time.time() - time.monotonic()
+
+
+def wall_at(monotonic_t):
+    """Wall-clock UTC time of a time.monotonic() reading, for the raw per-request logs."""
+    return datetime.fromtimestamp(monotonic_t + _WALL_MINUS_MONOTONIC, timezone.utc).isoformat(timespec="milliseconds")
+
+
+REQUEST_FIELDS = ["repeat", "load_level", "offered_rps", "session_id", "in_window", "started_at",
+                  "spawn_ms", "total_ms", "exit_code", "timeout", "success"]
+RELAY_FIELDS = ["repeat", "load_level", "offered_rps", "accepted_at", "in_window", "duration_ms",
+                "upstream_ok", "connect_error"]
+
+
 PORT_BUDGET_SHARE = 0.9  # leave room for the host's other connections
 LOCAL_PORT_ERRORS = ("EADDRNOTAVAIL", "EADDRINUSE")
 
@@ -278,7 +292,16 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
     for _, code in failures:
         errors[code] = errors.get(code, 0) + 1
     limited = limited or local_port_limit(errors)
+    connect_errors = {a: code for a, _, code in relay.failures}
+    raw_requests = [{"session_id": r["id"], "in_window": int(r["in_window"]), "started_at": wall_at(r["begin"]),
+                     "spawn_ms": r["spawn_ms"], "total_ms": r["total_ms"], "exit_code": r["code"],
+                     "timeout": int(r["timeout"]), "success": int(r["code"] == 0 and r["out"] == refs[r["id"]])}
+                    for r in results]
+    raw_relay = [{"accepted_at": wall_at(a), "in_window": int(measure_from <= a < end), "duration_ms": (b - a) * 1000,
+                  "upstream_ok": int(up), "connect_error": connect_errors.get(a, "")}
+                 for a, b, up in relay.sessions if a >= start]
     return {
+        "_raw_requests": raw_requests, "_raw_relay": raw_relay,
         "step_started_at": step_started_at, "step_ended_at": wall_now(),
         "upstream_errors": errors, "upstream_failures_per_second": per_second,
         "upstream_failure_first": failures[0][0] if failures else None,
@@ -417,15 +440,26 @@ async def run(args):
         started_at = datetime.now(timezone.utc).isoformat()
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)  # runs/ is git-ignored, so a fresh clone lacks it
         with open(f"{args.out}.csv", "x", newline="", encoding="utf-8") as table, \
-                open(f"{args.out}.jsonl", "x", encoding="utf-8") as detail:
+                open(f"{args.out}.jsonl", "x", encoding="utf-8") as detail, \
+                open(f"{args.out}.requests.csv", "x", newline="", encoding="utf-8") as request_log, \
+                open(f"{args.out}.relay.csv", "x", newline="", encoding="utf-8") as relay_log:
             writer = csv.DictWriter(table, fieldnames=FIELDS)
             writer.writeheader()
+            request_writer = csv.DictWriter(request_log, fieldnames=REQUEST_FIELDS)
+            request_writer.writeheader()
+            relay_writer = csv.DictWriter(relay_log, fieldnames=RELAY_FIELDS)
+            relay_writer.writeheader()
             for repeat in range(1, args.repeats + 1):
                 for index, (rate, level) in enumerate(zip(args.rate_list, args.level_list)):
                     res = await run_step(command, args.listen_port, sessions, refs, relay, rate,
                                          args.warmup, args.duration, client_timeout=args.client_timeout,
                                          max_lag_ms=args.max_lag_ms, max_inflight=args.max_inflight,
                                          port_budget=args.port_budget, port_hold=args.port_hold)
+                    step = {"repeat": repeat, "load_level": level, "offered_rps": f"{rate:g}"}
+                    request_writer.writerows({**step, **row} for row in res.pop("_raw_requests"))
+                    relay_writer.writerows({**step, **row} for row in res.pop("_raw_relay"))
+                    request_log.flush()
+                    relay_log.flush()
                     writer.writerow(csv_row(args, repeat, level, res, started_at, commit))
                     table.flush()
                     detail.write(json.dumps({"repeat": repeat, "load_level": level, **res}) + "\n")

@@ -22,6 +22,13 @@ Windows의 Docker Desktop에서 실행하면 컨테이너가 여는 연결마다
 
 `--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다.
 
+## 지연 지표와 원본 기록
+
+- `p50_ms`·`p95_ms`(CSV): 측정 구간 안에서 **서버 접속에 성공한 중계 세션**의 접속~종료 시간. 접속 뒤 요청이 실패한 세션도 포함될 수 있다.
+- `process_p50_ms`·`process_p95_ms`(`OUT.jsonl`): **성공한 요청만**의 클라이언트 프로세스 시작~종료 시간(시작 시간 `spawn_*` 포함). 중계 기준보다 수 ms 낮다.
+- 요청별·세션별 원본도 함께 쓴다. `OUT.requests.csv`: 단계·세션 ID·측정 구간 여부(`in_window`)·시작 시각(UTC)·`spawn_ms`·`total_ms`·종료 코드·시간 초과·성공 여부. `OUT.relay.csv`: 단계·접속 시각(UTC)·측정 구간 여부·`duration_ms`·서버 접속 성공 여부·접속 오류 종류. 이 파일로 어떤 기준의 분위수든 다시 계산할 수 있다(중계 세션과 요청은 1:1로 짝지어지지 않는다).
+- 단계별로 두 지표를 나란히 모은 표는 `python3 scripts/e3-success-latency.py OUT [OUT ...] --out 파일.csv`로 만든다. `OUT.requests.csv`가 있으면 성공 요청 분위수를 원본에서 다시 계산해 `OUT.jsonl`과 일치하는지 확인한다.
+
 ## 서버 접속 실패 기록
 
 중계가 서버에 접속하지 못하면 오류 종류와 시각을 남긴다. `OUT.jsonl`의 각 단계에 `step_started_at`·`step_ended_at`(UTC), `upstream_errors`(종류별 건수), `upstream_failure_first`·`upstream_failure_last`, `upstream_failures_per_second`(초 단위 건수)가 들어가고, CSV `notes`에는 `upstream_errors=ECONNREFUSED:136,ECONNRESET:1 first=… last=…`처럼 요약이 붙는다. 종류는 Windows·Linux 공통 이름으로 쓴다: `ECONNREFUSED`(포트에서 거절), `ECONNRESET`·`ECONNABORTED`(연결 중 끊김), `TIMEOUT`(5초 안에 연결 안 됨), 그 밖은 errno 이름.

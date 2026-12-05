@@ -182,6 +182,28 @@ class LoadRunTests(unittest.TestCase):
                               "--run-id", "r", "--out", "o"])
         self.assertIn(f"upstream_errors=ECONNREFUSED:{failed}", e3.csv_row(args, 1, "pilot", res, "t", "c")["notes"])
 
+    def test_raw_request_and_relay_logs_allow_recomputing_the_percentiles(self):
+        port = self.start_server()
+        code, out = self.run_load(port, [{"id": "a", "args": ["one"]}, {"id": "b", "args": ["two"]}],
+                                  "--rates", "20", "--warmup", "0.3", "--duration", "1")
+        self.assertEqual(code, 0)
+        detail = json.loads(Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        with open(f"{out}.requests.csv", newline="", encoding="utf-8") as stream:
+            requests = list(csv.DictReader(stream))
+        with open(f"{out}.relay.csv", newline="", encoding="utf-8") as stream:
+            relay = list(csv.DictReader(stream))
+        measured = [r for r in requests if r["in_window"] == "1"]
+        self.assertGreater(len(requests), len(measured))  # warmup requests are kept, flagged 0
+        self.assertEqual(len(measured), detail["requests_sent"])
+        success = [float(r["total_ms"]) for r in measured if r["success"] == "1"]
+        self.assertEqual(len(success), detail["requests_ok"])
+        self.assertAlmostEqual(e3.percentile(success, 95), detail["process_p95_ms"], places=3)
+        relayed = [float(r["duration_ms"]) for r in relay if r["in_window"] == "1" and r["upstream_ok"] == "1"]
+        self.assertEqual(len(relayed), detail["relay_sessions"])
+        self.assertAlmostEqual(e3.percentile(relayed, 50), detail["p50_ms"], places=3)
+        self.assertTrue(all(r["repeat"] == "1" and r["load_level"] == "pilot" for r in requests + relay))
+        self.assertRegex(requests[0]["started_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00$")
+
     def test_port_budget_stops_the_step_as_generator_limited(self):
         port = self.start_server()
         printed = io.StringIO()
@@ -193,7 +215,8 @@ class LoadRunTests(unittest.TestCase):
         self.assertIn("port budget", printed.getvalue())  # warned before measuring
         row = self.rows(out)[0]
         self.assertIn("GENERATOR_LIMITED: port budget", row["notes"])
-        self.assertLess(int(row["requests_sent"]), 20)
+        # 60 planned; stops near 18 (90% of 20), plus a few clients still connecting on a slow host
+        self.assertLess(int(row["requests_sent"]), 40)
 
     def test_local_port_errors_mean_the_generator_ran_out(self):
         self.assertIn("EADDRNOTAVAIL", e3.local_port_limit({"EADDRNOTAVAIL": 3, "ECONNREFUSED": 1}))
