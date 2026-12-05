@@ -1,7 +1,9 @@
 """Tests for scripts/e3-load.py with a Python stand-in server and client, so no
 compiler or private material is needed.
 Run: python3 -m unittest discover -s scripts -p "test_e3*.py" -v"""
+import asyncio
 import csv
+import errno
 import importlib.util
 import json
 from pathlib import Path
@@ -150,6 +152,39 @@ class LoadRunTests(unittest.TestCase):
         details = [json.loads(line) for line in Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(details), 4)
         self.assertTrue(all(d["generator_limited"] is None and d["relay_sessions"] > 0 for d in details))
+
+    def test_upstream_failures_record_error_code_and_time(self):
+        closed = free_port()  # nothing listens here, so every upstream connect is refused
+
+        async def scenario():
+            relay = e3.Relay("127.0.0.1", closed)
+            port = free_port()
+            server = await asyncio.start_server(relay.handle, "127.0.0.1", port)
+            try:
+                return await e3.run_step(shlex.split(self.client), port, [{"id": "a", "args": ["x"]}],
+                                         {"a": "R:x"}, relay, 10, 0, 0.5, client_timeout=5,
+                                         max_lag_ms=500, max_inflight=100)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        res = asyncio.run(scenario())
+        failed = res["relay_upstream_failed"]
+        self.assertGreater(failed, 0)
+        self.assertEqual(res["upstream_errors"], {"ECONNREFUSED": failed})
+        self.assertEqual(sum(sum(c.values()) for c in res["upstream_failures_per_second"].values()), failed)
+        self.assertLessEqual(res["step_started_at"], res["upstream_failure_first"])
+        self.assertLessEqual(res["upstream_failure_first"], res["upstream_failure_last"])
+        self.assertLessEqual(res["upstream_failure_last"], res["step_ended_at"])
+        args = e3.parse_args(["--client", "c", "--sessions", "s", "--target", "h:1", "--rates", "10",
+                              "--run-id", "r", "--out", "o"])
+        self.assertIn(f"upstream_errors=ECONNREFUSED:{failed}", e3.csv_row(args, 1, "pilot", res, "t", "c")["notes"])
+
+    def test_connect_error_codes(self):
+        self.assertEqual(e3.connect_error_code(ConnectionRefusedError()), "ECONNREFUSED")
+        self.assertEqual(e3.connect_error_code(ConnectionResetError()), "ECONNRESET")
+        self.assertEqual(e3.connect_error_code(asyncio.TimeoutError()), "TIMEOUT")
+        self.assertEqual(e3.connect_error_code(OSError(errno.EHOSTUNREACH, "no route")), "EHOSTUNREACH")
 
     def test_missing_output_directory_is_created(self):
         port = self.start_server()

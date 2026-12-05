@@ -19,6 +19,7 @@ outside the repository when its arguments are private.
 import argparse
 import asyncio
 import csv
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -77,6 +78,25 @@ def git_commit():
         return ""
 
 
+_CONNECT_ERRORS = {ConnectionRefusedError: "ECONNREFUSED", ConnectionResetError: "ECONNRESET",
+                   ConnectionAbortedError: "ECONNABORTED"}
+
+
+def connect_error_code(exc):
+    """Portable name for an upstream connect failure (Windows and Linux errno values differ)."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "TIMEOUT"
+    for kind, code in _CONNECT_ERRORS.items():
+        if isinstance(exc, kind):
+            return code
+    code = errno.errorcode.get(getattr(exc, "errno", None), type(exc).__name__)
+    return code.removeprefix("WSA")
+
+
+def wall_now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 class Relay:
     """Forwards each accepted connection to the target and times it."""
 
@@ -85,6 +105,7 @@ class Relay:
         self.active = 0
         self.peak = 0
         self.sessions = []  # (accept_t, close_t, upstream_ok)
+        self.failures = []  # (accept_t, wall-clock time, error code) for upstream connect failures
         self.tasks = set()
 
     async def handle(self, reader, writer):
@@ -98,8 +119,9 @@ class Relay:
             upstream_ok = True
             await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
             up_writer.close()
-        except (OSError, asyncio.TimeoutError):
-            pass
+        except (OSError, asyncio.TimeoutError) as exc:
+            if not upstream_ok:
+                self.failures.append((accepted, wall_now(), connect_error_code(exc)))
         finally:
             writer.close()
             self.active -= 1
@@ -158,6 +180,7 @@ async def run_client(command, port, session, timeout):
 async def run_step(command, port, sessions, refs, relay, rate, warmup, duration, *,
                    client_timeout, max_lag_ms, max_inflight):
     interval = 1.0 / rate
+    step_started_at = wall_now()
     start = time.monotonic()
     measure_from = start + warmup
     end = measure_from + duration
@@ -214,7 +237,19 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
     in_window = [(a, b, up) for a, b, up in relay.sessions if measure_from <= a < end]
     relay_ms = [(b - a) * 1000 for a, b, up in in_window if up]
     spawn = [r["spawn_ms"] for r in window if r["spawn_ms"] is not None]
+    failures = sorted((when, code) for a, when, code in relay.failures if measure_from <= a < end)
+    per_second = {}
+    for when, code in failures:
+        counts = per_second.setdefault(when[:19] + "Z", {})
+        counts[code] = counts.get(code, 0) + 1
+    errors = {}
+    for _, code in failures:
+        errors[code] = errors.get(code, 0) + 1
     return {
+        "step_started_at": step_started_at, "step_ended_at": wall_now(),
+        "upstream_errors": errors, "upstream_failures_per_second": per_second,
+        "upstream_failure_first": failures[0][0] if failures else None,
+        "upstream_failure_last": failures[-1][0] if failures else None,
         "offered_rps": rate, "duration_s": duration, "measured_s": round(measured_s, 3),
         "generator_limited": limited,
         "requests_sent": len(window), "requests_ok": len(ok), "requests_error": len(window) - len(ok),
@@ -242,6 +277,10 @@ def csv_row(args, repeat, level, res, started_at, commit):
     notes = [args.notes] if args.notes else []
     if res["generator_limited"]:
         notes.append(f"GENERATOR_LIMITED: {res['generator_limited']} (not a server measurement)")
+    if res.get("upstream_errors"):
+        codes = ",".join(f"{code}:{n}" for code, n in sorted(res["upstream_errors"].items()))
+        notes.append(f"upstream_errors={codes} first={res['upstream_failure_first']} "
+                     f"last={res['upstream_failure_last']}")
     notes.append(f"generator_cpu={res['generator_cpu_pct']}% peak_conn={res['peak_connections']} "
                  f"spawn_p95={fmt(res['spawn_p95_ms'], 1)}ms max_tick_late={res['max_tick_late_ms']}ms")
     return {"run_id": args.run_id, "condition": args.condition, "repeat": repeat,
