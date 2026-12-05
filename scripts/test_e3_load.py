@@ -127,7 +127,7 @@ class LoadRunTests(unittest.TestCase):
         (self.dir / "sessions.json").write_text(json.dumps(sessions), encoding="utf-8")
         out = out or self.dir / f"out-{time.monotonic_ns()}"
         code = e3.main(["--client", self.client, "--sessions", str(self.dir / "sessions.json"),
-                        "--target", f"127.0.0.1:{target_port}", "--listen-port", str(free_port()),
+                        "--target", f"127.0.0.1:{target_port}",
                         "--run-id", "test-run", "--out", str(out), "--rest", "0.1", *extra])
         return code, out
 
@@ -160,15 +160,12 @@ class LoadRunTests(unittest.TestCase):
 
         async def scenario():
             relay = e3.Relay("127.0.0.1", closed)
-            port = free_port()
-            server = await asyncio.start_server(relay.handle, "127.0.0.1", port)
             try:
-                return await e3.run_step(shlex.split(self.client), port, [{"id": "a", "args": ["x"]}],
+                return await e3.run_step(shlex.split(self.client), [{"id": "a", "args": ["x"]}],
                                          {"a": "R:x"}, relay, 10, 0, 0.5, client_timeout=5,
                                          max_lag_ms=500, max_inflight=100)
             finally:
-                server.close()
-                await server.wait_closed()
+                await relay.close()
 
         res = asyncio.run(scenario())
         failed = res["relay_upstream_failed"]
@@ -203,6 +200,39 @@ class LoadRunTests(unittest.TestCase):
         self.assertAlmostEqual(e3.percentile(relayed, 50), detail["p50_ms"], places=3)
         self.assertTrue(all(r["repeat"] == "1" and r["load_level"] == "pilot" for r in requests + relay))
         self.assertRegex(requests[0]["started_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00$")
+
+    def request_log(self, out):
+        with open(f"{out}.requests.csv", newline="", encoding="utf-8") as stream:
+            return list(csv.DictReader(stream))
+
+    def test_each_request_links_its_success_and_relay_latency_by_id(self):
+        port = self.start_server()
+        code, out = self.run_load(port, [{"id": "a", "args": ["one"]}, {"id": "b", "args": ["two"]}],
+                                  "--rates", "30", "--warmup", "0.3", "--duration", "1")
+        self.assertEqual(code, 0)
+        detail = json.loads(Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        requests = self.request_log(out)
+        self.assertEqual(len({r["request_id"] for r in requests}), len(requests))
+        with open(f"{out}.relay.csv", newline="", encoding="utf-8") as stream:
+            relay = list(csv.DictReader(stream))
+        self.assertTrue({r["request_id"] for r in relay} <= {r["request_id"] for r in requests})
+        success = [r for r in requests if r["in_window"] == "1" and r["success"] == "1"]
+        self.assertTrue(success and all(r["relay_ms"] and r["upstream_ok"] == "1" for r in success))
+        relay_by_id = {r["request_id"]: float(r["duration_ms"]) for r in relay}
+        self.assertTrue(all(float(r["relay_ms"]) == relay_by_id[r["request_id"]] for r in success))
+        values = [float(r["relay_ms"]) for r in success]
+        self.assertAlmostEqual(detail["success_relay_p50_ms"], e3.percentile(values, 50), places=6)
+        self.assertAlmostEqual(detail["success_relay_p95_ms"], e3.percentile(values, 95), places=6)
+
+    def test_failed_requests_keep_their_relay_latency_but_leave_the_success_percentiles(self):
+        port = self.start_server(mode="counter")
+        code, out = self.run_load(port, [{"id": "a", "args": ["x"]}], "--rates", "10", "--warmup", "0",
+                                  "--duration", "0.5")
+        self.assertEqual(code, 0)
+        detail = json.loads(Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        measured = [r for r in self.request_log(out) if r["in_window"] == "1"]
+        self.assertTrue(measured and all(r["success"] == "0" and r["relay_ms"] for r in measured))
+        self.assertIsNone(detail["success_relay_p50_ms"])
 
     def test_port_budget_stops_the_step_as_generator_limited(self):
         port = self.start_server()

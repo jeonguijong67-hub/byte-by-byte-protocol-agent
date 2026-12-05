@@ -2,10 +2,11 @@
 """E3 load generator: open-loop TCP session load through a timing relay.
 
 One request = one TCP session made by one client process. At each tick of the
-target rate the generator starts `CLIENT LISTEN_PORT ARGS...` (ARGS taken in
-turn from the sessions file). The client connects to a local relay on
-127.0.0.1:LISTEN_PORT, which forwards to --target and times every TCP session
-from accept to close. Process start time is recorded separately.
+target rate the generator starts `CLIENT PORT ARGS...` (ARGS taken in turn
+from the sessions file). PORT is a local relay port reserved for that one
+request; the relay forwards to --target and times the TCP session from accept
+to close, so each request's relay time and success are recorded under one
+request_id. Process start time is recorded separately.
 
 A step is marked GENERATOR_LIMITED and stopped early when the generator, not
 the server, falls behind (tick lateness over --max-lag-ms, more than
@@ -113,9 +114,10 @@ def wall_at(monotonic_t):
     return datetime.fromtimestamp(monotonic_t + _WALL_MINUS_MONOTONIC, timezone.utc).isoformat(timespec="milliseconds")
 
 
-REQUEST_FIELDS = ["repeat", "load_level", "offered_rps", "session_id", "in_window", "started_at",
-                  "spawn_ms", "total_ms", "exit_code", "timeout", "success"]
-RELAY_FIELDS = ["repeat", "load_level", "offered_rps", "accepted_at", "in_window", "duration_ms",
+REQUEST_FIELDS = ["repeat", "load_level", "offered_rps", "request_id", "session_id", "in_window", "started_at",
+                  "spawn_ms", "total_ms", "exit_code", "timeout", "success", "relay_ms", "upstream_ok",
+                  "connect_error"]
+RELAY_FIELDS = ["repeat", "load_level", "offered_rps", "request_id", "accepted_at", "in_window", "duration_ms",
                 "upstream_ok", "connect_error"]
 
 
@@ -132,16 +134,46 @@ def local_port_limit(errors):
 
 
 class Relay:
-    """Forwards each accepted connection to the target and times it."""
+    """Forwards each accepted connection to the target and times it.
+
+    Each client gets its own local listening port while it runs (acquire/release),
+    so every relayed session carries the request_id of the client that opened it.
+    """
 
     def __init__(self, host, port):
         self.target = (host, port)
         self.active = 0
         self.peak = 0
-        self.sessions = []  # (accept_t, close_t, upstream_ok)
+        self.sessions = []  # (accept_t, close_t, upstream_ok, request_id, connect_error)
         self.failures = []  # (accept_t, wall-clock time, error code) for upstream connect failures
         self.opened = deque()  # accept_t of every upstream attempt, for the port budget
         self.tasks = set()
+        self.servers = []
+        self.free_ports = []
+        self.owner = {}  # local port -> request_id of the client currently using it
+        self.last_request_id = 0
+
+    async def acquire(self):
+        """A local relay port reserved for one client, and that client's new request_id."""
+        if self.free_ports:
+            port = self.free_ports.pop()
+        else:
+            server = await asyncio.start_server(self.handle, "127.0.0.1", 0, backlog=64)
+            self.servers.append(server)
+            port = server.sockets[0].getsockname()[1]
+        self.last_request_id += 1
+        self.owner[port] = self.last_request_id
+        return port, self.last_request_id
+
+    def release(self, port):
+        self.free_ports.append(port)
+
+    async def close(self, timeout=10.0):
+        for server in self.servers:
+            server.close()
+        for server in self.servers:
+            await server.wait_closed()
+        await self.drain(timeout)
 
     def opened_within(self, seconds):
         cutoff = time.monotonic() - seconds
@@ -152,10 +184,11 @@ class Relay:
     async def handle(self, reader, writer):
         self.tasks.add(asyncio.current_task())
         accepted = time.monotonic()
+        request_id = self.owner.get(writer.get_extra_info("sockname")[1])
         self.opened.append(accepted)
         self.active += 1
         self.peak = max(self.peak, self.active)
-        upstream_ok = False
+        upstream_ok, error = False, ""
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*self.target), 5)
             upstream_ok = True
@@ -163,11 +196,12 @@ class Relay:
             up_writer.close()
         except (OSError, asyncio.TimeoutError) as exc:
             if not upstream_ok:
-                self.failures.append((accepted, wall_now(), connect_error_code(exc)))
+                error = connect_error_code(exc)
+                self.failures.append((accepted, wall_now(), error))
         finally:
             writer.close()
             self.active -= 1
-            self.sessions.append((accepted, time.monotonic(), upstream_ok))
+            self.sessions.append((accepted, time.monotonic(), upstream_ok, request_id, error))
             self.tasks.discard(asyncio.current_task())
 
     async def drain(self, timeout):
@@ -219,7 +253,7 @@ async def run_client(command, port, session, timeout):
     return result
 
 
-async def run_step(command, port, sessions, refs, relay, rate, warmup, duration, *,
+async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
                    client_timeout, max_lag_ms, max_inflight, port_budget=0, port_hold=120.0):
     interval = 1.0 / rate
     step_started_at = wall_now()
@@ -262,26 +296,41 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
                        f"(budget {port_budget}, stop at {PORT_BUDGET_SHARE:.0%})")
             break
         session = sessions[tick % len(sessions)]
+        port, request_id = await relay.acquire()
         task = asyncio.create_task(run_client(command, port, session, client_timeout))
         inflight += 1
         task.add_done_callback(done)
-        tasks.append((due >= measure_from, task))
+        task.add_done_callback(lambda _task, port=port: relay.release(port))
+        tasks.append((due >= measure_from, request_id, task))
         tick += 1
     stopped = time.monotonic()
     if not sampler.done():
         sampler.cancel()
     cpu["b"] = cpu_sample()
     results = []
-    for in_window, task in tasks:
+    for in_window, request_id, task in tasks:
         item = await task
         item["in_window"] = in_window
+        item["request_id"] = request_id
         results.append(item)
+    await relay.drain(client_timeout)  # relay sessions close just after their client exits
 
     window = [r for r in results if r["in_window"]]
     ok = [r for r in window if r["code"] == 0 and r["out"] == refs[r["id"]]]
     measured_s = max(0.0, min(stopped, end) - measure_from) if limited else duration
-    in_window = [(a, b, up) for a, b, up in relay.sessions if measure_from <= a < end]
+    in_window = [(a, b, up) for a, b, up, *_ in relay.sessions if measure_from <= a < end]
     relay_ms = [(b - a) * 1000 for a, b, up in in_window if up]
+    step_ids = {r["request_id"] for r in results}
+    relayed = {}
+    for a, b, up, request_id, error in relay.sessions:
+        if request_id in step_ids and request_id not in relayed:
+            relayed[request_id] = (a, b, up, error)
+    for r in results:
+        a, b, up, error = relayed.get(r["request_id"], (None, None, None, ""))
+        r["success"] = r["code"] == 0 and r["out"] == refs[r["id"]]
+        r["relay_ms"] = None if a is None else (b - a) * 1000
+        r["upstream_ok"], r["connect_error"] = up, error
+    success_relay = [r["relay_ms"] for r in window if r["success"] and r["relay_ms"] is not None]
     spawn = [r["spawn_ms"] for r in window if r["spawn_ms"] is not None]
     failures = sorted((when, code) for a, when, code in relay.failures if measure_from <= a < end)
     per_second = {}
@@ -292,14 +341,15 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
     for _, code in failures:
         errors[code] = errors.get(code, 0) + 1
     limited = limited or local_port_limit(errors)
-    connect_errors = {a: code for a, _, code in relay.failures}
-    raw_requests = [{"session_id": r["id"], "in_window": int(r["in_window"]), "started_at": wall_at(r["begin"]),
-                     "spawn_ms": r["spawn_ms"], "total_ms": r["total_ms"], "exit_code": r["code"],
-                     "timeout": int(r["timeout"]), "success": int(r["code"] == 0 and r["out"] == refs[r["id"]])}
+    raw_requests = [{"request_id": r["request_id"], "session_id": r["id"], "in_window": int(r["in_window"]),
+                     "started_at": wall_at(r["begin"]), "spawn_ms": r["spawn_ms"], "total_ms": r["total_ms"],
+                     "exit_code": r["code"], "timeout": int(r["timeout"]), "success": int(r["success"]),
+                     "relay_ms": r["relay_ms"], "upstream_ok": "" if r["upstream_ok"] is None else int(r["upstream_ok"]),
+                     "connect_error": r["connect_error"]}
                     for r in results]
-    raw_relay = [{"accepted_at": wall_at(a), "in_window": int(measure_from <= a < end), "duration_ms": (b - a) * 1000,
-                  "upstream_ok": int(up), "connect_error": connect_errors.get(a, "")}
-                 for a, b, up in relay.sessions if a >= start]
+    raw_relay = [{"request_id": request_id, "accepted_at": wall_at(a), "in_window": int(measure_from <= a < end),
+                  "duration_ms": (b - a) * 1000, "upstream_ok": int(up), "connect_error": error}
+                 for a, b, up, request_id, error in relay.sessions if request_id in step_ids]
     return {
         "_raw_requests": raw_requests, "_raw_relay": raw_relay,
         "step_started_at": step_started_at, "step_ended_at": wall_now(),
@@ -317,6 +367,7 @@ async def run_step(command, port, sessions, refs, relay, rate, warmup, duration,
         "p50_ms": percentile(relay_ms, 50), "p95_ms": percentile(relay_ms, 95),
         "process_p50_ms": percentile([r["total_ms"] for r in ok], 50),
         "process_p95_ms": percentile([r["total_ms"] for r in ok], 95),
+        "success_relay_p50_ms": percentile(success_relay, 50), "success_relay_p95_ms": percentile(success_relay, 95),
         "spawn_p50_ms": percentile(spawn, 50), "spawn_p95_ms": percentile(spawn, 95),
         "peak_connections": relay.peak, "generator_cpu_pct": cpu_busy(cpu.get("a"), cpu.get("b")),
         "max_tick_late_ms": round(max_late * 1000, 1),
@@ -366,7 +417,6 @@ def parse_args(argv):
     ap.add_argument("--client", required=True, help='client command, e.g. "/path/n10-client"; run as CLIENT PORT ARGS...')
     ap.add_argument("--sessions", required=True, help='JSON list of {"id", "args"}')
     ap.add_argument("--target", required=True, help="server HOST:PORT the relay forwards to")
-    ap.add_argument("--listen-port", type=int, default=19010, help="local relay port the client connects to")
     ap.add_argument("--rates", required=True, help="comma-separated sessions/s, e.g. 10,50,100")
     ap.add_argument("--levels", default="", help="comma-separated low/medium/high per rate; omit for pilot")
     ap.add_argument("--warmup", type=float, default=10.0)
@@ -413,19 +463,20 @@ async def run(args):
     sessions = load_sessions(args.sessions)
     commit = git_commit() if args.code_commit is None else args.code_commit
     relay = Relay(args.target_host, args.target_port)
-    server = await asyncio.start_server(relay.handle, "127.0.0.1", args.listen_port, backlog=4096)
     status = 0
     try:
         refs = {}
         for session in sessions:  # reference output: one sequential run per session
             before = len(relay.sessions)
-            result = await run_client(command, args.listen_port, session, args.client_timeout)
+            port, _ = await relay.acquire()
+            result = await run_client(command, port, session, args.client_timeout)
+            relay.release(port)
             await relay.drain(args.client_timeout)
             relayed = relay.sessions[before:]
-            if result["code"] != 0 or not relayed or not all(up for _, _, up in relayed):
+            if result["code"] != 0 or not relayed or not all(up for _, _, up, *_ in relayed):
                 print(f"reference run failed for {session['id']}: code={result['code']} "
                       f"timeout={result['timeout']} error={result['exc']} "
-                      f"relay_sessions={len(relayed)} upstream_ok={all(up for _, _, up in relayed)}",
+                      f"relay_sessions={len(relayed)} upstream_ok={all(up for _, _, up, *_ in relayed)}",
                       file=sys.stderr)
                 return 2
             refs[session["id"]] = result["out"]
@@ -451,7 +502,7 @@ async def run(args):
             relay_writer.writeheader()
             for repeat in range(1, args.repeats + 1):
                 for index, (rate, level) in enumerate(zip(args.rate_list, args.level_list)):
-                    res = await run_step(command, args.listen_port, sessions, refs, relay, rate,
+                    res = await run_step(command, sessions, refs, relay, rate,
                                          args.warmup, args.duration, client_timeout=args.client_timeout,
                                          max_lag_ms=args.max_lag_ms, max_inflight=args.max_inflight,
                                          port_budget=args.port_budget, port_hold=args.port_hold)
@@ -479,9 +530,7 @@ async def run(args):
                     if not last:
                         await asyncio.sleep(args.rest)
     finally:
-        server.close()
-        await server.wait_closed()
-        await relay.drain(args.client_timeout)
+        await relay.close(args.client_timeout)
     return status
 
 

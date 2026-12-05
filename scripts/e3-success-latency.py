@@ -6,10 +6,14 @@ upstream connect succeeded, which can include sessions whose request then
 failed. This table adds the latency of successful requests only, measured at
 the client process (start to exit, includes process start-up; see spawn_p50_ms).
 
+Runs made after per-request relay ports were added also link each request's
+success and relay time by request_id, giving success_relay_p50/p95_ms: the
+relay latency of successful requests only. Older runs leave those empty and
+show relay_non_success_max instead, an upper bound on failed sessions inside
+the relay figures.
+
 For each OUT prefix it reads OUT.csv and OUT.jsonl. When OUT.requests.csv exists
-(e3-load.py since the raw logs were added) the success-only percentiles are
-recomputed from it and must match the jsonl. Older runs have only the jsonl
-values, which e3-load.py computed from the same successful requests.
+the success-only percentiles are recomputed from it and must match the jsonl.
 
 Usage: e3-success-latency.py OUT [OUT ...] --out success-latency.csv
 """
@@ -27,18 +31,21 @@ percentile = _e3.percentile
 
 FIELDS = ["run_id", "repeat", "load_level", "offered_rps", "requests_sent", "requests_ok",
           "relay_p50_ms", "relay_p95_ms", "relay_non_success_max",
-          "success_p50_ms", "success_p95_ms", "spawn_p50_ms", "source", "code_commit"]
+          "success_p50_ms", "success_p95_ms", "success_relay_p50_ms", "success_relay_p95_ms",
+          "spawn_p50_ms", "source", "code_commit"]
 
 
 def _raw_success(path):
-    """{(repeat, load_level, offered_rps): [total_ms of successful in-window requests]}"""
+    """{(repeat, load_level, offered_rps): ([total_ms], [relay_ms] or None)} of successful in-window requests"""
     steps = {}
     with open(path, newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
             key = (row["repeat"], row["load_level"], row["offered_rps"])
-            values = steps.setdefault(key, [])
+            totals, relays = steps.setdefault(key, ([], [] if "relay_ms" in row else None))
             if row["in_window"] == "1" and row["success"] == "1":
-                values.append(float(row["total_ms"]))
+                totals.append(float(row["total_ms"]))
+                if relays is not None and row["relay_ms"]:
+                    relays.append(float(row["relay_ms"]))
     return steps
 
 
@@ -53,17 +60,27 @@ def rows_for(prefix):
     rows = []
     for row, detail in zip(summary, details):
         p50, p95, source = detail.get("process_p50_ms"), detail.get("process_p95_ms"), "jsonl"
+        relay50, relay95 = detail.get("success_relay_p50_ms"), detail.get("success_relay_p95_ms")
+        linked = False
         if raw is not None:
-            values = raw.get((row["repeat"], row["load_level"], row["offered_rps"]), [])
-            p50, p95, source = percentile(values, 50), percentile(values, 95), "raw"
+            totals, relays = raw.get((row["repeat"], row["load_level"], row["offered_rps"]), ([], None))
+            p50, p95, source = percentile(totals, 50), percentile(totals, 95), "raw"
             if (p50, p95) != (detail.get("process_p50_ms"), detail.get("process_p95_ms")):
                 raise SystemExit(f"{prefix} repeat {row['repeat']} {row['load_level']}: raw log disagrees with jsonl")
+            if relays is not None:
+                linked = True
+                relay50, relay95 = percentile(relays, 50), percentile(relays, 95)
+                if (relay50, relay95) != (detail.get("success_relay_p50_ms"), detail.get("success_relay_p95_ms")):
+                    raise SystemExit(f"{prefix} repeat {row['repeat']} {row['load_level']}: "
+                                     "raw relay latency disagrees with jsonl")
         rows.append({"run_id": row["run_id"], "repeat": row["repeat"], "load_level": row["load_level"],
                      "offered_rps": row["offered_rps"], "requests_sent": detail["requests_sent"],
                      "requests_ok": detail["requests_ok"], "relay_p50_ms": detail.get("p50_ms"),
                      "relay_p95_ms": detail.get("p95_ms"),
-                     "relay_non_success_max": max(0, detail["relay_sessions"] - detail["requests_ok"]),
-                     "success_p50_ms": p50, "success_p95_ms": p95, "spawn_p50_ms": detail.get("spawn_p50_ms"),
+                     "relay_non_success_max": 0 if linked else max(0, detail["relay_sessions"] - detail["requests_ok"]),
+                     "success_p50_ms": p50, "success_p95_ms": p95,
+                     "success_relay_p50_ms": relay50, "success_relay_p95_ms": relay95,
+                     "spawn_p50_ms": detail.get("spawn_p50_ms"),
                      "source": source, "code_commit": row["code_commit"]})
     return rows
 
