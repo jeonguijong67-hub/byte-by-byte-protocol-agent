@@ -1,0 +1,8 @@
+[
+  {"id": "e1", "args": ["alpha"]},
+  {"id": "e2", "args": ["bravo", "charlie", "delta"]},
+  {"id": "e3", "args": ["echo", "foxtrot"]},
+  {"id": "e4", "args": ["golf", "hotel", "india", "juliet"]},
+  {"id": "e5", "args": ["kilo", "lima", "mike"]},
+  {"id": "e6", "args": ["november", "oscar", "papa", "quebec", "romeo"]}
+]

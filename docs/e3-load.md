@@ -41,3 +41,26 @@ python3 scripts/e3-load.py --client /path/client --sessions /저장소밖/sessio
 | 같은 조건 200/s·400/s | 워밍업 중 예약 지연 500ms 초과 → `GENERATOR_LIMITED`. 에뮬레이션에서 클라이언트 프로세스를 초당 200개 띄우지 못함 |
 
 파일럿(22:22, 이전 버전 도구, 김태형 MacBook 서버·같은 공유기 대역): 10·50·100/s 모두 오류 0·처리율 100%. 200/s는 부하 쪽 프로세스 시작 지연으로 무효. 100/s를 넘는 구간은 x86 부하 기기에서 다시 잰다.
+
+## 대조 측정: 에코 서버
+
+실패가 N10 서버 때문인지, 서버 앞의 포트 게시·중계 경로 때문인지 가르기 위한 측정이다. 서버 기기에서는 N10 서버 자리(같은 컨테이너, 같은 주소·포트)에 에코 서버만 바꿔 띄우고 포트 게시와 중계는 그대로 둔다.
+
+```sh
+node scripts/e3-echo-server.mjs 127.0.0.1 19010   # 연결마다 요청 전체를 돌려줌, 바쁜 초마다 accepted=N errors=M 한 줄
+```
+
+부하 기기에서는 같은 도구에 에코 클라이언트(C, N10 클라이언트처럼 가볍게 뜸)와 공개 세션 파일을 쓴다.
+
+```sh
+gcc -O2 -Wall -Wextra -o /tmp/e3-echo-client scripts/e3-echo-client.c
+python3 scripts/e3-load.py --client /tmp/e3-echo-client --sessions scripts/e3-echo-sessions.json \
+  --target 서버IP:포트 --rates 125,250 --levels medium,high --warmup 10 --duration 60 --repeats 3 \
+  --condition echo-control --client-version e3-echo-client --client-origin control \
+  --run-id E3-echo-control-YYYYMMDD --server-spec "… -> e3-echo-server.mjs" --link "separate hosts, same Wi-Fi" \
+  --out runs/e3/E3-echo-control-YYYYMMDD
+```
+
+에코에서도 같은 요청률에서 접속 실패가 나면 경로 쪽, 나지 않으면 N10 서버·중계 쪽으로 좁힌다. 서버 기기의 `accepted=` 줄과 부하 기기의 `upstream_failures_per_second`를 초 단위로 맞춰 본다(두 기기 시간 동기화 필요).
+
+2026-12-05 갤럭시북 리허설(AI 실행): 컨테이너 안에서 직접 연결하면 400/s까지 오류 0. 갤럭시북 Docker Desktop 게시 포트를 거치면 250/s 10초를 4회 중 3회는 오류 0, 1회는 `ECONNREFUSED` 103건(4%)과 연결 131건이 약 8분 뒤에야 서버에 도착해 그 단계가 8분 걸림. 원인은 확인하지 못했다.
