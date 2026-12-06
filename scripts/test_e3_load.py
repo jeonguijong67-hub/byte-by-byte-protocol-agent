@@ -197,7 +197,7 @@ class LoadRunTests(unittest.TestCase):
         self.assertAlmostEqual(e3.percentile(success, 95), detail["process_p95_ms"], places=3)
         relayed = [float(r["duration_ms"]) for r in relay if r["in_window"] == "1" and r["upstream_ok"] == "1"]
         self.assertEqual(len(relayed), detail["relay_sessions"])
-        self.assertAlmostEqual(e3.percentile(relayed, 50), detail["p50_ms"], places=3)
+        self.assertAlmostEqual(e3.percentile(relayed, 50), detail["relay_all_p50_ms"], places=3)
         self.assertTrue(all(r["repeat"] == "1" and r["load_level"] == "pilot" for r in requests + relay))
         self.assertRegex(requests[0]["started_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00$")
 
@@ -223,6 +223,12 @@ class LoadRunTests(unittest.TestCase):
         values = [float(r["relay_ms"]) for r in success]
         self.assertAlmostEqual(detail["success_relay_p50_ms"], e3.percentile(values, 50), places=6)
         self.assertAlmostEqual(detail["success_relay_p95_ms"], e3.percentile(values, 95), places=6)
+        # load-summary.csv p50_ms/p95_ms are the same success-only relay latency
+        row = self.rows(out)[0]
+        self.assertEqual(row["p50_ms"], str(round(e3.percentile(values, 50), 2)))
+        self.assertEqual(row["p95_ms"], str(round(e3.percentile(values, 95), 2)))
+        self.assertEqual((detail["p50_ms"], detail["p95_ms"]),
+                         (detail["success_relay_p50_ms"], detail["success_relay_p95_ms"]))
 
     def test_failed_requests_keep_their_relay_latency_but_leave_the_success_percentiles(self):
         port = self.start_server(mode="counter")
@@ -233,6 +239,11 @@ class LoadRunTests(unittest.TestCase):
         measured = [r for r in self.request_log(out) if r["in_window"] == "1"]
         self.assertTrue(measured and all(r["success"] == "0" and r["relay_ms"] for r in measured))
         self.assertIsNone(detail["success_relay_p50_ms"])
+        # no successful request: both CSV latency cells are empty, though relay sessions existed
+        row = self.rows(out)[0]
+        self.assertEqual((row["requests_ok"], row["p50_ms"], row["p95_ms"]), ("0", "", ""))
+        self.assertGreater(detail["relay_sessions"], 0)
+        self.assertIsNotNone(detail["relay_all_p95_ms"])
 
     def test_port_budget_stops_the_step_as_generator_limited(self):
         port = self.start_server()

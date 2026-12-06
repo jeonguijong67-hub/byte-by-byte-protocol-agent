@@ -364,7 +364,10 @@ async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
         "output_mismatch": sum(1 for r in window if r["code"] == 0 and r["out"] != refs[r["id"]]),
         "spawn_failed": sum(1 for r in window if r["exc"]),
         "relay_sessions": len(relay_ms), "relay_upstream_failed": len(in_window) - len(relay_ms),
-        "p50_ms": percentile(relay_ms, 50), "p95_ms": percentile(relay_ms, 95),
+        # load-summary.csv p50_ms/p95_ms: relay latency of successful requests only (empty when none succeed).
+        # relay_all_*: every relay session whose upstream connect succeeded, kept for comparison.
+        "p50_ms": percentile(success_relay, 50), "p95_ms": percentile(success_relay, 95),
+        "relay_all_p50_ms": percentile(relay_ms, 50), "relay_all_p95_ms": percentile(relay_ms, 95),
         "process_p50_ms": percentile([r["total_ms"] for r in ok], 50),
         "process_p95_ms": percentile([r["total_ms"] for r in ok], 95),
         "success_relay_p50_ms": percentile(success_relay, 50), "success_relay_p95_ms": percentile(success_relay, 95),

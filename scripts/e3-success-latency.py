@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Success-only latency per E3 step, next to the relay latency in load-summary.csv.
 
-load-summary.csv p50_ms/p95_ms are relay sessions (accept to close) whose
-upstream connect succeeded, which can include sessions whose request then
-failed. This table adds the latency of successful requests only, measured at
+Before success-only CSV latency, load-summary.csv p50_ms/p95_ms were relay
+sessions (accept to close) whose upstream connect succeeded, which can include
+sessions whose request then failed; newer runs keep that figure as
+relay_all_p50/p95_ms in OUT.jsonl, shown here as relay_p50/p95_ms. This table adds the latency of successful requests only, measured at
 the client process (start to exit, includes process start-up; see spawn_p50_ms).
 
 Runs made after per-request relay ports were added also link each request's
@@ -75,8 +76,8 @@ def rows_for(prefix):
                                      "raw relay latency disagrees with jsonl")
         rows.append({"run_id": row["run_id"], "repeat": row["repeat"], "load_level": row["load_level"],
                      "offered_rps": row["offered_rps"], "requests_sent": detail["requests_sent"],
-                     "requests_ok": detail["requests_ok"], "relay_p50_ms": detail.get("p50_ms"),
-                     "relay_p95_ms": detail.get("p95_ms"),
+                     "requests_ok": detail["requests_ok"], "relay_p50_ms": detail.get("relay_all_p50_ms", detail.get("p50_ms")),
+                     "relay_p95_ms": detail.get("relay_all_p95_ms", detail.get("p95_ms")),
                      "relay_non_success_max": 0 if linked else max(0, detail["relay_sessions"] - detail["requests_ok"]),
                      "success_p50_ms": p50, "success_p95_ms": p95,
                      "success_relay_p50_ms": relay50, "success_relay_p95_ms": relay95,
