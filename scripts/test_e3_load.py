@@ -23,9 +23,10 @@ e3 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(e3)
 
 # Reads the whole request, then replies. Mode "echo" is deterministic;
-# mode "counter" makes every reply different, so outputs stop matching.
+# mode "counter" makes every reply different, so outputs stop matching;
+# mode "mixed" echoes, except a request containing "bad" waits 0.3 s and gets a counter reply.
 FAKE_SERVER = r'''
-import socket, sys, threading
+import socket, sys, threading, time
 port, mode = int(sys.argv[1]), sys.argv[2]
 count = 0
 lock = threading.Lock()
@@ -37,7 +38,10 @@ def serve(conn):
     with lock:
         count += 1
         n = count
-    conn.sendall(b"R:" + data if mode == "echo" else b"N:%d" % n)
+    bad = mode == "counter" or (mode == "mixed" and b"bad" in data)
+    if mode == "mixed" and bad:
+        time.sleep(0.3)
+    conn.sendall(b"N:%d" % n if bad else b"R:" + data)
     conn.close()
 listener = socket.socket()
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -49,11 +53,16 @@ while True:
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 '''
 
-# Usage: fake_client.py PORT [--sleep=S] WORD...
+# Usage: fake_client.py PORT [--sleep=S] [--reconnect=S] WORD...
+# --reconnect=S opens and drops one connection, waits S seconds, then makes the real request.
 FAKE_CLIENT = r'''
 import socket, sys, time
 port, args = int(sys.argv[1]), sys.argv[2:]
 for a in [a for a in args if a.startswith("--sleep=")]:
+    time.sleep(float(a.split("=", 1)[1]))
+    args.remove(a)
+for a in [a for a in args if a.startswith("--reconnect=")]:
+    socket.create_connection(("127.0.0.1", port), timeout=5).close()
     time.sleep(float(a.split("=", 1)[1]))
     args.remove(a)
 s = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -244,6 +253,61 @@ class LoadRunTests(unittest.TestCase):
         self.assertEqual((row["requests_ok"], row["p50_ms"], row["p95_ms"]), ("0", "", ""))
         self.assertGreater(detail["relay_sessions"], 0)
         self.assertIsNotNone(detail["relay_all_p95_ms"])
+
+    def test_mixed_success_and_failure_keeps_failed_latency_out_of_csv(self):
+        port = self.start_server(mode="mixed")
+        code, out = self.run_load(port, [{"id": "a", "args": ["one"]}, {"id": "b", "args": ["bad"]}],
+                                  "--rates", "10", "--warmup", "0.2", "--duration", "1.5")
+        self.assertEqual(code, 0)
+        row = self.rows(out)[0]
+        detail = json.loads(Path(f"{out}.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        measured = [r for r in self.request_log(out) if r["in_window"] == "1"]
+        success = [float(r["relay_ms"]) for r in measured if r["success"] == "1"]
+        failed = [float(r["relay_ms"]) for r in measured if r["success"] == "0"]
+        self.assertTrue(success and failed)
+        self.assertGreaterEqual(min(failed), 300)  # failed requests are the slow ones
+        self.assertEqual(row["p50_ms"], str(round(e3.percentile(success, 50), 2)))
+        self.assertEqual(row["p95_ms"], str(round(e3.percentile(success, 95), 2)))
+        self.assertLess(float(row["p95_ms"]), 300)
+        self.assertGreaterEqual(detail["relay_all_p95_ms"], 300)
+        self.assertEqual(detail["success_relay_missing"], 0)
+
+    def test_a_reconnecting_client_is_timed_from_first_connect_to_last_close(self):
+        port = self.start_server()
+        code, out = self.run_load(port, [{"id": "a", "args": ["--reconnect=0.2", "x"]}],
+                                  "--rates", "5", "--warmup", "0", "--duration", "1")
+        self.assertEqual(code, 0)
+        measured = [r for r in self.request_log(out) if r["in_window"] == "1"]
+        self.assertTrue(measured and all(r["success"] == "1" and r["relay_count"] == "2" for r in measured))
+        self.assertTrue(all(float(r["relay_ms"]) >= 200 for r in measured))
+        self.assertGreaterEqual(float(self.rows(out)[0]["p50_ms"]), 200)
+
+    def test_released_relay_port_rests_before_reuse(self):
+        async def scenario():
+            relay = e3.Relay("127.0.0.1", 1)
+            try:
+                first, _ = await relay.acquire()
+                relay.release(first)
+                second, _ = await relay.acquire()  # first is still resting
+                relay.reuse_delay = 0
+                relay.release(second)
+                third, _ = await relay.acquire()  # oldest rested port comes back first
+                return first, second, third
+            finally:
+                await relay.close()
+
+        first, second, third = asyncio.run(scenario())
+        self.assertNotEqual(first, second)
+        self.assertEqual(third, first)
+
+    def test_successful_requests_without_relay_session_are_noted(self):
+        args = e3.parse_args(["--client", "c", "--sessions", "s", "--target", "h:1", "--rates", "10",
+                              "--run-id", "r", "--out", "o"])
+        res = {"requests_sent": 10, "requests_ok": 10, "requests_error": 0, "measured_s": 1, "offered_rps": 10,
+               "generator_limited": None, "upstream_errors": {}, "success_relay_missing": 2,
+               "p50_ms": 5.0, "p95_ms": 9.0, "generator_cpu_pct": None, "peak_connections": 1,
+               "spawn_p95_ms": 1.0, "max_tick_late_ms": 0.0}
+        self.assertIn("success_relay_missing=2", e3.csv_row(args, 1, "pilot", res, "t", "c")["notes"])
 
     def test_port_budget_stops_the_step_as_generator_limited(self):
         port = self.start_server()
