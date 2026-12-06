@@ -116,7 +116,7 @@ def wall_at(monotonic_t):
 
 REQUEST_FIELDS = ["repeat", "load_level", "offered_rps", "request_id", "session_id", "in_window", "started_at",
                   "spawn_ms", "total_ms", "exit_code", "timeout", "success", "relay_ms", "upstream_ok",
-                  "connect_error"]
+                  "connect_error", "relay_count"]
 RELAY_FIELDS = ["repeat", "load_level", "offered_rps", "request_id", "accepted_at", "in_window", "duration_ms",
                 "upstream_ok", "connect_error"]
 
@@ -138,7 +138,10 @@ class Relay:
 
     Each client gets its own local listening port while it runs (acquire/release),
     so every relayed session carries the request_id of the client that opened it.
+    A released port rests for reuse_delay seconds before another client gets it, so
+    a session whose handler starts late is still tagged with the client that opened it.
     """
+    reuse_delay = 1.0
 
     def __init__(self, host, port):
         self.target = (host, port)
@@ -149,14 +152,14 @@ class Relay:
         self.opened = deque()  # accept_t of every upstream attempt, for the port budget
         self.tasks = set()
         self.servers = []
-        self.free_ports = []
+        self.free_ports = deque()  # (release_t, port), oldest first
         self.owner = {}  # local port -> request_id of the client currently using it
         self.last_request_id = 0
 
     async def acquire(self):
         """A local relay port reserved for one client, and that client's new request_id."""
-        if self.free_ports:
-            port = self.free_ports.pop()
+        if self.free_ports and self.free_ports[0][0] <= time.monotonic() - self.reuse_delay:
+            port = self.free_ports.popleft()[1]
         else:
             server = await asyncio.start_server(self.handle, "127.0.0.1", 0, backlog=64)
             self.servers.append(server)
@@ -166,7 +169,7 @@ class Relay:
         return port, self.last_request_id
 
     def release(self, port):
-        self.free_ports.append(port)
+        self.free_ports.append((time.monotonic(), port))
 
     async def close(self, timeout=10.0):
         for server in self.servers:
@@ -321,16 +324,21 @@ async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
     in_window = [(a, b, up) for a, b, up, *_ in relay.sessions if measure_from <= a < end]
     relay_ms = [(b - a) * 1000 for a, b, up in in_window if up]
     step_ids = {r["request_id"] for r in results}
+    # A request's relay latency runs from its first accepted session to its last closed one,
+    # so a client that reconnects (for example after a failed attempt) is timed end to end.
     relayed = {}
     for a, b, up, request_id, error in relay.sessions:
-        if request_id in step_ids and request_id not in relayed:
-            relayed[request_id] = (a, b, up, error)
+        if request_id not in step_ids:
+            continue
+        first, last, any_up, first_error, count = relayed.get(request_id, (a, b, False, "", 0))
+        relayed[request_id] = (min(first, a), max(last, b), any_up or up, first_error or error, count + 1)
     for r in results:
-        a, b, up, error = relayed.get(r["request_id"], (None, None, None, ""))
+        a, b, up, error, count = relayed.get(r["request_id"], (None, None, None, "", 0))
         r["success"] = r["code"] == 0 and r["out"] == refs[r["id"]]
         r["relay_ms"] = None if a is None else (b - a) * 1000
-        r["upstream_ok"], r["connect_error"] = up, error
+        r["upstream_ok"], r["connect_error"], r["relay_count"] = up, error, count
     success_relay = [r["relay_ms"] for r in window if r["success"] and r["relay_ms"] is not None]
+    success_relay_missing = sum(1 for r in window if r["success"] and r["relay_ms"] is None)
     spawn = [r["spawn_ms"] for r in window if r["spawn_ms"] is not None]
     failures = sorted((when, code) for a, when, code in relay.failures if measure_from <= a < end)
     per_second = {}
@@ -345,7 +353,7 @@ async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
                      "started_at": wall_at(r["begin"]), "spawn_ms": r["spawn_ms"], "total_ms": r["total_ms"],
                      "exit_code": r["code"], "timeout": int(r["timeout"]), "success": int(r["success"]),
                      "relay_ms": r["relay_ms"], "upstream_ok": "" if r["upstream_ok"] is None else int(r["upstream_ok"]),
-                     "connect_error": r["connect_error"]}
+                     "connect_error": r["connect_error"], "relay_count": r["relay_count"]}
                     for r in results]
     raw_relay = [{"request_id": request_id, "accepted_at": wall_at(a), "in_window": int(measure_from <= a < end),
                   "duration_ms": (b - a) * 1000, "upstream_ok": int(up), "connect_error": error}
@@ -370,6 +378,7 @@ async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
         "relay_all_p50_ms": percentile(relay_ms, 50), "relay_all_p95_ms": percentile(relay_ms, 95),
         "process_p50_ms": percentile([r["total_ms"] for r in ok], 50),
         "process_p95_ms": percentile([r["total_ms"] for r in ok], 95),
+        "success_relay_missing": success_relay_missing,
         "success_relay_p50_ms": percentile(success_relay, 50), "success_relay_p95_ms": percentile(success_relay, 95),
         "spawn_p50_ms": percentile(spawn, 50), "spawn_p95_ms": percentile(spawn, 95),
         "peak_connections": relay.peak, "generator_cpu_pct": cpu_busy(cpu.get("a"), cpu.get("b")),
@@ -391,6 +400,9 @@ def csv_row(args, repeat, level, res, started_at, commit):
         codes = ",".join(f"{code}:{n}" for code, n in sorted(res["upstream_errors"].items()))
         notes.append(f"upstream_errors={codes} first={res['upstream_failure_first']} "
                      f"last={res['upstream_failure_last']}")
+    if res.get("success_relay_missing"):
+        notes.append(f"success_relay_missing={res['success_relay_missing']} (successful requests with no relay "
+                     "session, left out of p50/p95)")
     notes.append(f"generator_cpu={res['generator_cpu_pct']}% peak_conn={res['peak_connections']} "
                  f"spawn_p95={fmt(res['spawn_p95_ms'], 1)}ms max_tick_late={res['max_tick_late_ms']}ms")
     return {"run_id": args.run_id, "condition": args.condition, "repeat": repeat,
