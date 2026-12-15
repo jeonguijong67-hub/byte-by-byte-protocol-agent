@@ -20,7 +20,7 @@
 
 Windows의 Docker Desktop에서 실행하면 컨테이너가 여는 연결마다 **Windows 포트**를 하나씩 쓰고, 그 포트는 연결이 끝난 뒤에도 TIME_WAIT로 120초 묶인다. 기본 동적 포트는 16,384개라서, 지속할 수 있는 최대는 약 16384 ÷ 120 ≈ 136세션/초다. 이를 넘으면 포트가 바닥난 몇 초 동안 서버와 상관없이 모든 연결이 `ECONNREFUSED`로 실패하고, 가장 오래된 포트가 풀릴 때(첫 연결 뒤 약 120초) 회복된다(2026-12-05 김태형 서버 진단: N10·에코 모두 250/s에서 같은 실패, 컨테이너 연결 1,000개 → Windows TIME_WAIT 1,006개).
 
-`--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다.
+`--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다. 반납한 중계 포트가 쉬는 동안 새 중계 포트를 열지 못해도(`EMFILE` 등) 그 단계를 멈추고 `GENERATOR_LIMITED: could not open a relay port (오류)`로 적는다. 그때까지의 회차 기록은 그대로 남는다.
 
 ## 지연 지표와 원본 기록
 

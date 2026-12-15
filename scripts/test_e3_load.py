@@ -265,11 +265,14 @@ class LoadRunTests(unittest.TestCase):
         success = [float(r["relay_ms"]) for r in measured if r["success"] == "1"]
         failed = [float(r["relay_ms"]) for r in measured if r["success"] == "0"]
         self.assertTrue(success and failed)
-        self.assertGreaterEqual(min(failed), 300)  # failed requests are the slow ones
+        # Compare samples, not clock thresholds (timer resolution differs by OS):
+        # the CSV holds the success-only percentiles, the all-session ones include the slower failures.
+        self.assertGreater(min(failed), max(success))
         self.assertEqual(row["p50_ms"], str(round(e3.percentile(success, 50), 2)))
         self.assertEqual(row["p95_ms"], str(round(e3.percentile(success, 95), 2)))
-        self.assertLess(float(row["p95_ms"]), 300)
-        self.assertGreaterEqual(detail["relay_all_p95_ms"], 300)
+        relayed = success + failed
+        self.assertAlmostEqual(detail["relay_all_p95_ms"], e3.percentile(relayed, 95), places=6)
+        self.assertGreater(detail["relay_all_p95_ms"], detail["p95_ms"])
         self.assertEqual(detail["success_relay_missing"], 0)
 
     def test_a_reconnecting_client_is_timed_from_first_connect_to_last_close(self):
@@ -279,8 +282,10 @@ class LoadRunTests(unittest.TestCase):
         self.assertEqual(code, 0)
         measured = [r for r in self.request_log(out) if r["in_window"] == "1"]
         self.assertTrue(measured and all(r["success"] == "1" and r["relay_count"] == "2" for r in measured))
-        self.assertTrue(all(float(r["relay_ms"]) >= 200 for r in measured))
-        self.assertGreaterEqual(float(self.rows(out)[0]["p50_ms"]), 200)
+        # each request spans both connections, so it lasts longer than its own process start-up gap;
+        # 150 ms leaves room for coarse OS timers under the 0.2 s pause
+        self.assertTrue(all(float(r["relay_ms"]) >= 150 for r in measured))
+        self.assertGreaterEqual(float(self.rows(out)[0]["p50_ms"]), 150)
 
     def test_released_relay_port_rests_before_reuse(self):
         async def scenario():
@@ -299,6 +304,36 @@ class LoadRunTests(unittest.TestCase):
         first, second, third = asyncio.run(scenario())
         self.assertNotEqual(first, second)
         self.assertEqual(third, first)
+
+    def test_relay_port_failure_ends_the_step_as_generator_limited(self):
+        port = self.start_server()
+
+        async def scenario():
+            relay = e3.Relay("127.0.0.1", port)
+            opened = 0
+            real_acquire = relay.acquire
+
+            async def acquire():
+                nonlocal opened
+                opened += 1
+                if opened > 2:  # like a host with no sockets left while released ports rest
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return await real_acquire()
+
+            relay.acquire = acquire
+            try:
+                return await e3.run_step(shlex.split(self.client), [{"id": "a", "args": ["x"]}],
+                                         {"a": "R:x"}, relay, 20, 0, 1, client_timeout=5,
+                                         max_lag_ms=500, max_inflight=100)
+            finally:
+                await relay.close()
+
+        res = asyncio.run(scenario())
+        self.assertIn("could not open a relay port (EMFILE)", res["generator_limited"])
+        self.assertEqual(res["requests_sent"], 2)
+        args = e3.parse_args(["--client", "c", "--sessions", "s", "--target", "h:1", "--rates", "20",
+                              "--run-id", "r", "--out", "o"])
+        self.assertIn("GENERATOR_LIMITED", e3.csv_row(args, 1, "pilot", res, "t", "c")["notes"])
 
     def test_successful_requests_without_relay_session_are_noted(self):
         args = e3.parse_args(["--client", "c", "--sessions", "s", "--target", "h:1", "--rates", "10",

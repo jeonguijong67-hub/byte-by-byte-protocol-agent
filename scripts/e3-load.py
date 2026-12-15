@@ -299,7 +299,11 @@ async def run_step(command, sessions, refs, relay, rate, warmup, duration, *,
                        f"(budget {port_budget}, stop at {PORT_BUDGET_SHARE:.0%})")
             break
         session = sessions[tick % len(sessions)]
-        port, request_id = await relay.acquire()
+        try:
+            port, request_id = await relay.acquire()
+        except OSError as exc:  # no new relay port while released ones rest: the generator host is out of sockets
+            limited = f"could not open a relay port ({connect_error_code(exc)})"
+            break
         task = asyncio.create_task(run_client(command, port, session, client_timeout))
         inflight += 1
         task.add_done_callback(done)
