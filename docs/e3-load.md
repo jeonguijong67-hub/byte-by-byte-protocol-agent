@@ -7,7 +7,7 @@
 ## 측정 방식 (2026-12-02 김태형·권세현 합의)
 
 - **요청 1건 = TCP 세션 하나.** 목표 요청률의 간격마다 클라이언트 프로세스를 하나 띄운다(open-loop). 응답을 기다리지 않고 다음 요청을 시작하므로, 서버가 느려져도 시도 요청률이 낮아지지 않는다.
-- 클라이언트는 `CLIENT 포트 인자...`로 실행되어 부하 기기의 `127.0.0.1:포트` 중계에 접속한다. 포트는 요청마다 따로 배정하고 끝나면 재사용하므로, 중계 세션과 요청이 같은 요청 ID로 이어진다. 중계는 서버(`--target`)로 연결을 넘기고, **세션마다 접속부터 종료까지 시간**을 잰다. 이 가운데 **성공한 요청**의 값이 `p50_ms`·`p95_ms`다. 프로세스 시작 시간은 따로 기록한다.
+- 클라이언트는 `CLIENT 포트 인자...`로 실행되어 부하 기기의 `127.0.0.1:포트` 중계에 접속한다. 포트는 요청마다 따로 배정하고, 클라이언트가 끝난 뒤 1초 쉬었다가 다른 요청에 다시 준다. 그래서 중계 세션과 요청이 같은 요청 ID로 이어진다. 중계는 서버(`--target`)로 연결을 넘기고, **세션마다 접속부터 종료까지 시간**을 잰다. 이 가운데 **성공한 요청**의 값이 `p50_ms`·`p95_ms`다. 프로세스 시작 시간은 따로 기록한다.
 - 세션 인자는 `--sessions` 파일(`[{"id", "args": [...]}]`)에서 차례로 쓴다. 측정 전 세션마다 한 번 실행한 출력이 기준이다. **종료 코드 0이고 출력이 기준과 같으면 성공**, 그 밖(다른 출력·0이 아닌 종료·시간 초과)은 오류다. 기준 실행에서 중계가 서버에 연결하지 못하면 측정하지 않는다(종료 코드 2).
 - **안정 기준:** 오류율 1% 미만, 성공 처리율이 목표 요청률의 95% 이상.
 - **단계:** 10 → 50 → 100 → 200 → 400세션/초로 짧게 올려 최대 안정 요청률을 찾고, 그 약 10%·50%·100%를 `low`·`medium`·`high`로 한다. 본 측정은 워밍업 10초 + 측정 60초, 단계마다 3회 반복.
@@ -20,14 +20,14 @@
 
 Windows의 Docker Desktop에서 실행하면 컨테이너가 여는 연결마다 **Windows 포트**를 하나씩 쓰고, 그 포트는 연결이 끝난 뒤에도 TIME_WAIT로 120초 묶인다. 기본 동적 포트는 16,384개라서, 지속할 수 있는 최대는 약 16384 ÷ 120 ≈ 136세션/초다. 이를 넘으면 포트가 바닥난 몇 초 동안 서버와 상관없이 모든 연결이 `ECONNREFUSED`로 실패하고, 가장 오래된 포트가 풀릴 때(첫 연결 뒤 약 120초) 회복된다(2026-12-05 김태형 서버 진단: N10·에코 모두 250/s에서 같은 실패, 컨테이너 연결 1,000개 → Windows TIME_WAIT 1,006개).
 
-`--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다.
+`--port-budget 16384 --port-hold 120`을 주면 도구가 최근 `--port-hold`초 동안 연 연결 수를 세어 예산의 90%에 닿는 단계를 멈추고 `GENERATOR_LIMITED: port budget …`으로 적는다. 측정 전에 예산을 넘을 요청률은 경고한다. 예산 값은 `netsh int ipv4 show dynamicport tcp`의 Number of Ports다. 포트를 늘리려면 관리자 PowerShell에서 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`(되돌리기: `start=49152 num=16384`) 후 `--port-budget 55535`로 측정한다. 부하 기기 자체에서 `EADDRNOTAVAIL`·`EADDRINUSE`가 나도 그 단계는 `GENERATOR_LIMITED`다. 반납한 중계 포트가 쉬는 동안 새 중계 포트를 열지 못해도(`EMFILE` 등) 그 단계를 멈추고 `GENERATOR_LIMITED: could not open a relay port (오류)`로 적는다. 그때까지의 회차 기록은 그대로 남는다.
 
 ## 지연 지표와 원본 기록
 
-- `p50_ms`·`p95_ms`(CSV·`OUT.jsonl`): 측정 구간 안에서 **성공한 요청만**의 중계 지연(접속~종료). 요청 ID로 요청과 중계 세션을 잇는다. 성공이 0건이면 두 칸 모두 비운다(N03 §2.3 정상 응답 지연).
+- `p50_ms`·`p95_ms`(CSV·`OUT.jsonl`): 측정 구간 안에서 **성공한 요청만**의 중계 지연(접속~종료). 요청 ID로 요청과 중계 세션을 잇는다. 요청 하나가 여러 번 접속하면(재시도 등) 첫 접속부터 마지막 종료까지를 그 요청의 중계 지연으로 본다(접속 수는 `OUT.requests.csv`의 `relay_count`). 성공이 0건이면 두 칸 모두 비운다(N03 §2.3 정상 응답 지연). 성공했는데 중계 세션이 없는 요청은 분위수에서 빠지며, 그 수를 `OUT.jsonl`의 `success_relay_missing`과 CSV `notes`에 남긴다.
 - `relay_all_p50_ms`·`relay_all_p95_ms`(`OUT.jsonl`): 성공 여부와 관계없이 **서버 접속에 성공한 중계 세션 전체**. 2026-12-05 측정 결과(`docs/evidence/E3-2026-12-05*.csv`)의 `p50_ms`·`p95_ms`는 이 이전 정의로 기록됐다.
 - `process_p50_ms`·`process_p95_ms`(`OUT.jsonl`): **성공한 요청만**의 클라이언트 프로세스 시작~종료 시간(시작 시간 `spawn_*` 포함). 중계 기준보다 수 ms 낮다.
-- `success_relay_p50_ms`·`success_relay_p95_ms`(`OUT.jsonl`): **성공한 요청만**의 중계 지연. 요청 ID로 요청과 중계 세션을 잇기 때문에 정확하다.
+- `success_relay_p50_ms`·`success_relay_p95_ms`(`OUT.jsonl`): **성공한 요청만**의 중계 지연. CSV `p50_ms`·`p95_ms`와 같은 값이다.
 - 요청별·세션별 원본도 함께 쓴다. `OUT.requests.csv`: 단계·요청 ID·세션 ID·측정 구간 여부(`in_window`)·시작 시각(UTC)·`spawn_ms`·`total_ms`·종료 코드·시간 초과·성공 여부·`relay_ms`·서버 접속 성공 여부·접속 오류 종류. `OUT.relay.csv`: 단계·요청 ID·접속 시각(UTC)·측정 구간 여부·`duration_ms`·서버 접속 성공 여부·접속 오류 종류. 이 파일로 어떤 기준의 분위수든 다시 계산할 수 있다.
 - 단계별로 두 지표를 나란히 모은 표는 `python3 scripts/e3-success-latency.py OUT [OUT ...] --out 파일.csv`로 만든다. `OUT.requests.csv`가 있으면 성공 요청 분위수를 원본에서 다시 계산해 `OUT.jsonl`과 일치하는지 확인한다.
 
